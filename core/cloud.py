@@ -128,7 +128,8 @@ MANIFEST = (
 REQUIREMENTS = (
     "google-genai>=2.8.0,<3", "httpx>=0.27,<1", "requests>=2.31,<3",
     "cryptography>=42,<50", "psutil>=5.9,<8", "beautifulsoup4>=4.12,<5", "ddgs>=9,<10",
-    "pdfplumber", "PyPDF2", "python-docx", "python-pptx", "pillow>=10,<13", "openpyxl",
+    "pdfplumber>=0.10,<1", "PyPDF2>=3,<4", "python-docx>=1,<2", "python-pptx>=0.6.23,<2",
+    "pillow>=10,<13", "openpyxl>=3.1,<4",
 )
 
 # Imported by the installed service's own Python before it is (re)started: a
@@ -1320,6 +1321,11 @@ class ToolBox:
         action, now = str(a.get("action") or "list").lower(), user_now()
         routines = self.rt.routines
         if action == "add":
+            # A reminder or task outlives this turn and runs again and again. A
+            # page read earlier in the turn must not be able to plant one.
+            if ctx.get("tainted"):
+                return outcome.failed("schedule", (
+                    "this turn has already read web or file content, so nothing from it can be scheduled or put into the briefing — ask the user to send that request again as its own message"))
             text = str(a.get("reminder") or a.get("text") or "").strip()
             task = str(a.get("task") or a.get("prompt") or "").strip()
             if not (text or task):
@@ -1365,6 +1371,10 @@ class ToolBox:
             return outcome.started("briefing", note="it is being put together and sent to the phone")
         current = normalise_briefing(self.state.brief.read())
         if action == "set":
+            # `extra` and `topics` are instructions every future briefing obeys.
+            if ctx.get("tainted"):
+                return outcome.failed("briefing", (
+                    "this turn has already read web or file content, so nothing from it can be scheduled or put into the briefing — ask the user to send that request again as its own message"))
             changes = {k: a[k] for k in ("enabled", "times", "days", "city", "weather", "reminders",
                                          "tasks", "topics", "extra", "length", "language") if k in a}
             if not changes:
@@ -1764,8 +1774,30 @@ def serve(runtime, host: str, port: int, cert: Path, key: Path):
 
     def blocked(ip):
         with fails_lock:
-            fails[ip] = [t for t in fails.get(ip, []) if time.time() - t < 900]
-            return len(fails[ip]) >= 10
+            now = time.time()
+            recent = [t for t in fails.get(ip, []) if now - t < 900]
+            if recent:
+                fails[ip] = recent
+            else:
+                fails.pop(ip, None)          # do not remember addresses that went quiet
+            return len(recent) >= 10
+
+    def note_failure(ip):
+        with fails_lock:
+            fails.setdefault(ip, []).append(time.time())
+            if len(fails) > 5000:            # bound memory against a wide scan
+                cutoff = time.time() - 900
+                for k in [k for k, v in fails.items() if not v or v[-1] < cutoff]:
+                    del fails[k]
+
+    # Everything below runs BEFORE the secret is checked, so it is what an
+    # unauthenticated stranger can make this process do. Cap it: a handshake
+    # gets 8 seconds (a real client needs one), an address gets 8 open
+    # connections, the whole server gets 128, and a failed handshake counts
+    # toward the same ten-strikes block as a wrong secret.
+    MAX_CONNS, MAX_PER_IP, HANDSHAKE_SECONDS = 128, 8, 8.0
+    slots = threading.BoundedSemaphore(MAX_CONNS)
+    per_ip: dict = {}
 
     class Server(ThreadingHTTPServer):
         daemon_threads = allow_reuse_address = True
@@ -1781,12 +1813,44 @@ def serve(runtime, host: str, port: int, cert: Path, key: Path):
         server_version, sys_version = "ultron-cloud", ""
 
         def setup(self):
-            self.request.settimeout(70)
+            ip = self.client_address[0]
+            if blocked(ip):
+                raise ConnectionAbortedError
+            with fails_lock:
+                if per_ip.get(ip, 0) >= MAX_PER_IP or not slots.acquire(blocking=False):
+                    raise ConnectionAbortedError
+                per_ip[ip] = per_ip.get(ip, 0) + 1
+            self._held = ip
             try:
-                self.request.do_handshake()
-            except (ssl.SSLError, OSError):
-                raise ConnectionAbortedError from None
-            super().setup()
+                self.request.settimeout(HANDSHAKE_SECONDS)
+                try:
+                    self.request.do_handshake()
+                except (ssl.SSLError, OSError):
+                    note_failure(ip)
+                    raise ConnectionAbortedError from None
+                self.request.settimeout(70)
+                super().setup()
+            except BaseException:
+                self._free()
+                raise
+
+        def _free(self):
+            ip, self._held = getattr(self, "_held", None), None
+            if ip is None:
+                return
+            with fails_lock:
+                left = per_ip.get(ip, 1) - 1
+                if left <= 0:
+                    per_ip.pop(ip, None)
+                else:
+                    per_ip[ip] = left
+            slots.release()
+
+        def finish(self):
+            try:
+                super().finish()
+            finally:
+                self._free()
 
         def log_message(self, *a):
             pass
@@ -1811,8 +1875,7 @@ def serve(runtime, host: str, port: int, cert: Path, key: Path):
                 return self._send(429, {"error": "too many failed attempts"})
             auth = self.headers.get("Authorization", "")
             if not auth.startswith("Bearer ") or not secret_matches(auth[7:], current_secret()):
-                with fails_lock:
-                    fails.setdefault(ip, []).append(time.time())
+                note_failure(ip)
                 runtime.log(f"SYS: link — rejected an unauthenticated request from {ip}")
                 return self._send(401, {"error": "unauthorized"})
             with fails_lock:
@@ -2741,7 +2804,34 @@ def _as_service(dest: Path, *args: str, capture: bool = False):
                *args, cwd=str(dest), capture_output=capture, text=True)
 
 
-def install(port: int, host: str) -> None:
+def _ssh_ports(extra: int = 0) -> list:
+    """Every port sshd may be listening on: 22, the one deploy connected to,
+    the one this very session arrived on, and any `Port` in sshd's config.
+    `ufw allow OpenSSH` covers only 22, and enabling ufw without the real port
+    locks the owner out of their own server."""
+    found = {22}
+    if extra:
+        found.add(int(extra))
+    conn = os.environ.get("SSH_CONNECTION", "").split()
+    if len(conn) == 4 and conn[3].isdigit():
+        found.add(int(conn[3]))
+    cfgs = [Path("/etc/ssh/sshd_config")]
+    try:
+        cfgs += sorted(Path("/etc/ssh/sshd_config.d").glob("*.conf"))
+    except OSError:
+        pass
+    for cfg in cfgs:
+        try:
+            for line in cfg.read_text(errors="replace").splitlines():
+                parts = line.split("#", 1)[0].split()
+                if len(parts) == 2 and parts[0].lower() == "port" and parts[1].isdigit():
+                    found.add(int(parts[1]))
+        except OSError:
+            continue
+    return sorted(p for p in found if 0 < p < 65536)
+
+
+def install(port: int, host: str, ssh_port: int = 0) -> None:
     """Safe to run again: updates the code and keeps the secret, memory,
     settings, schedule and workspace."""
     if os.name != "posix" or os.geteuid() != 0:
@@ -2824,6 +2914,8 @@ def install(port: int, host: str) -> None:
 
     _say("▶ Firewall")
     _sh("ufw", "allow", "OpenSSH", capture_output=True)
+    for ssh in _ssh_ports(ssh_port):
+        _sh("ufw", "allow", f"{ssh}/tcp", capture_output=True)
     _sh("ufw", "allow", f"{port}/tcp", capture_output=True)
     _sh("ufw", "--force", "enable", capture_output=True)
 
@@ -2883,7 +2975,11 @@ def deploy(target: str, port: int, host: str, ssh_port: int, key: str = "") -> N
                 tar.addfile(info, io.BytesIO(data))
         _say(f"▶ Uploading {len(MANIFEST)} files to {target}")
         _sh("scp", "-P", str(ssh_port), *opts, str(bundle), f"{target}:/tmp/ultron-cloud.tgz")
-    args = f"install --port {int(port)}" + (f" --host {host}" if host else "")
+    if host and not re.fullmatch(r"[A-Za-z0-9.:_-]{1,253}", host):
+        raise SystemExit("--host must be a hostname or IP address.")
+    import shlex
+    args = (f"install --port {int(port)} --ssh-port {int(ssh_port)}"
+            + (f" --host {shlex.quote(host)}" if host else ""))
     remote = ("set -e; rm -rf ~/ultron-src; tar xzf /tmp/ultron-cloud.tgz -C ~; "
               "rm -f /tmp/ultron-cloud.tgz; cd ~/ultron-src; "
               "command -v python3 >/dev/null || (apt-get update -q && apt-get install -y -q python3); "
@@ -2913,7 +3009,7 @@ def main() -> None:
             raise SystemExit("usage: python -m core.cloud deploy SERVER_IP [--key PRIVATE_KEY_FILE]")
         return deploy(args.target, args.port or DEFAULT_PORT, args.host, args.ssh_port, args.key)
     if args.command == "install":
-        return install(args.port or DEFAULT_PORT, args.host)
+        return install(args.port or DEFAULT_PORT, args.host, args.ssh_port)
 
     if str(BASE_DIR) not in sys.path:
         sys.path.insert(0, str(BASE_DIR))

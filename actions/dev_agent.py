@@ -262,13 +262,121 @@ Code for {file_path}:"""
             raise RateLimitError(str(e))
         raise
 
+# ─────────────────────────────────────────────────────────────────────────────
+#  HARDENING: commands and packages chosen by the model
+# ─────────────────────────────────────────────────────────────────────────────
+# The planner's `run_command` and `dependencies` come out of an LLM. They are
+# untrusted input: a poisoned page or file the model has read can steer them.
+#   * run_command is reduced to "run a script that is inside the project".
+#   * dependencies must be plain PyPI names, and only well-known ones install
+#     without asking. Anything else needs "dev_agent_auto_install": true in
+#     config/api_keys.json, and is otherwise reported to the user to install.
+#   * installs use --only-binary=:all: so no sdist setup.py runs at install time.
+
+_SAFE_PACKAGES = {
+    "requests", "flask", "fastapi", "uvicorn", "numpy", "pandas", "matplotlib",
+    "pillow", "beautifulsoup4", "lxml", "pygame", "pyqt6", "pyside6", "tkinter",
+    "customtkinter", "pytest", "python-dotenv", "httpx", "aiohttp", "pydantic",
+    "sqlalchemy", "scipy", "scikit-learn", "opencv-python", "pyyaml", "rich",
+    "click", "typer", "colorama", "tqdm", "jinja2", "psutil", "pyperclip",
+    "pyautogui", "openpyxl", "python-docx", "pypdf", "reportlab", "seaborn",
+    "plotly", "streamlit", "websockets", "schedule", "pyttsx3",
+}
+_SPEC_RE = re.compile(
+    r"^\s*([A-Za-z0-9][A-Za-z0-9._-]{0,80})\s*"
+    r"((?:==|>=|<=|~=|!=|>|<)\s*[0-9][0-9A-Za-z.*+!-]*)?\s*$"
+)
+_SHELL_META = re.compile(r"[&|;<>`$%^\n\r\"'(){}*?!~]")
+_NPM_SCRIPT = re.compile(r"^[A-Za-z0-9:_-]{1,40}$")
+
+
+def _config_flag(name: str, default: bool = False) -> bool:
+    try:
+        with open(API_CONFIG_PATH, "r", encoding="utf-8") as f:
+            return bool(json.load(f).get(name, default))
+    except Exception:
+        return default
+
+
+def _parse_dependency(dep) -> str | None:
+    """'requests>=2' -> 'requests>=2'. Anything that is not a bare PyPI name
+    with an optional version bound (URLs, flags, extras, paths) -> None."""
+    if not isinstance(dep, str):
+        return None
+    m = _SPEC_RE.match(dep)
+    if not m:
+        return None
+    return m.group(1) + (m.group(2) or "").replace(" ", "")
+
+
+def _package_allowed(spec: str) -> bool:
+    name = re.split(r"[=<>!~]", spec)[0]
+    norm = re.sub(r"[-_.]+", "-", name.lower())
+    return norm in _SAFE_PACKAGES or _config_flag("dev_agent_auto_install")
+
+
+def _safe_run_argv(run_command: str, project_dir: Path) -> list[str] | None:
+    """The argv for a model-chosen run command, or None if it is not one of:
+    python <script in project> | python -m pytest/unittest | node <script in
+    project> | npm start/test/run <script>. No shell, no -c, no absolute paths
+    outside the project."""
+    if not isinstance(run_command, str) or _SHELL_META.search(run_command):
+        return None
+    parts = run_command.split()
+    if not parts:
+        return None
+    root = project_dir.resolve()
+
+    def inside(arg: str, exts: tuple) -> bool:
+        if arg.startswith("-") or not arg.lower().endswith(exts):
+            return False
+        try:
+            target = (root / arg).resolve()
+            target.relative_to(root)
+            return target.is_file()
+        except (ValueError, OSError):
+            return False
+
+    exe = parts[0].lower().removesuffix(".exe")
+    rest = parts[1:]
+    if exe in ("python", "python3", "py"):
+        flags = []
+        while rest and rest[0] == "-u":
+            flags.append(rest.pop(0))
+        if rest and rest[0] == "-m" and len(rest) >= 2 and rest[1] in ("pytest", "unittest"):
+            return [sys.executable, *flags, *rest]
+        if rest and inside(rest[0], (".py",)):
+            return [sys.executable, *flags, *rest]
+        return None
+    if exe == "node":
+        node = shutil.which("node")
+        if node and rest and inside(rest[0], (".js", ".mjs", ".cjs")):
+            return [node, *rest]
+        return None
+    if exe == "npm":
+        npm = shutil.which("npm")
+        if not npm or not rest:
+            return None
+        if rest[0] in ("start", "test") and len(rest) == 1:
+            return [npm, *rest]
+        if rest[0] == "run" and len(rest) == 2 and _NPM_SCRIPT.match(rest[1]):
+            return [npm, *rest]
+    return None
+
+
 def _install_dependencies(dependencies: list[str], project_dir: Path) -> str:
     if not dependencies:
         return "No external dependencies."
 
     to_install = []
+    skipped = []
     for dep in dependencies:
-        pkg_name = re.split(r"[>=<!]", dep)[0].strip()
+        spec = _parse_dependency(dep)
+        if spec is None or not _package_allowed(spec):
+            skipped.append(str(dep))
+            continue
+        dep = spec
+        pkg_name = re.split(r"[>=<!~]", dep)[0].strip()
         result = subprocess.run(
             [sys.executable, "-m", "pip", "show", pkg_name],
             capture_output=True, text=True
@@ -278,36 +386,48 @@ def _install_dependencies(dependencies: list[str], project_dir: Path) -> str:
         else:
             print(f"[DevAgent] ✓ Already installed: {pkg_name}")
 
+    note = ""
+    if skipped:
+        note = (" NOT auto-installed (not on the safe list; install them yourself "
+                "or set dev_agent_auto_install): " + ", ".join(skipped))
+
     if not to_install:
+        if skipped:
+            return "Nothing installed." + note
         return f"All dependencies already installed: {', '.join(dependencies)}"
 
     print(f"[DevAgent] 📦 Installing: {to_install}")
     try:
         result = subprocess.run(
-            [sys.executable, "-m", "pip", "install"] + to_install,
+            [sys.executable, "-m", "pip", "install", "--only-binary=:all:"] + to_install,
             capture_output=True, text=True,
             encoding="utf-8", errors="replace",
             timeout=120, cwd=str(project_dir)
         )
         if result.returncode == 0:
-            return f"Installed: {', '.join(to_install)}"
-        return f"Install warning (non-fatal): {result.stderr[:200]}"
+            return f"Installed: {', '.join(to_install)}" + note
+        return f"Install warning (non-fatal): {result.stderr[:200]}" + note
     except subprocess.TimeoutExpired:
         return "Dependency install timed out (non-fatal)."
     except Exception as e:
         return f"Install error (non-fatal): {e}"
 
 def _open_vscode(project_dir: Path) -> bool:
+    # No shell: the folder name came from a model, and cmd.exe would read
+    # & ^ % in it as syntax. Resolve the launcher to a real path instead.
+    if _SHELL_META.search(project_dir.name):
+        return False
     vscode_candidates = [
-        "code",
+        shutil.which("code"),
         rf"C:\Users\{Path.home().name}\AppData\Local\Programs\Microsoft VS Code\bin\code.cmd",
         r"C:\Program Files\Microsoft VS Code\bin\code.cmd",
     ]
     for cmd in vscode_candidates:
+        if not cmd or not Path(cmd).exists():
+            continue
         try:
             subprocess.Popen(
                 [cmd, str(project_dir)],
-                shell=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL
             )
@@ -321,12 +441,13 @@ def _open_vscode(project_dir: Path) -> bool:
 def _run_project(run_command: str, project_dir: Path, timeout: int = 30) -> str:
     print(f"[DevAgent] 🚀 Running: {run_command}")
     try:
-        parts = run_command.split()
-        if parts[0].lower() == "python":
-            parts[0] = sys.executable
+        argv = _safe_run_argv(run_command, project_dir)
+        if argv is None:
+            return (f"Run blocked: {run_command!r} is not a script inside the "
+                    f"project (python/node/npm only).")
 
         result = subprocess.run(
-            parts,
+            argv,
             capture_output=True, text=True,
             encoding="utf-8", errors="replace",
             timeout=timeout,
@@ -361,10 +482,14 @@ def _try_auto_install(error_output: str, project_dir: Path) -> bool:
         return False
 
     pkg = match.group(1).replace("_", "-").split(".")[0]
+    spec = _parse_dependency(pkg)
+    if spec is None or not _package_allowed(spec):
+        print(f"[DevAgent] Not auto-installing '{pkg}' (not on the safe list).")
+        return False
     print(f"[DevAgent] 🔧 Auto-installing missing package: {pkg}")
     try:
         result = subprocess.run(
-            [sys.executable, "-m", "pip", "install", pkg],
+            [sys.executable, "-m", "pip", "install", "--only-binary=:all:", pkg],
             capture_output=True, text=True,
             encoding="utf-8", errors="replace",
             timeout=60, cwd=str(project_dir)
@@ -556,6 +681,17 @@ def _build_project(
         msg = "I could not write any project files, sir."
         if speak: speak(msg)
         return msg
+
+    if _safe_run_argv(run_command, project_dir) is None:
+        fallback = f"python {entry_point}"
+        if _safe_run_argv(fallback, project_dir) is not None:
+            log(f"Unsafe run command {run_command!r} replaced with {fallback!r}.")
+            run_command = fallback
+        else:
+            msg = (f"The plan's run command was not a script inside the project, "
+                   f"so I did not run it. Project saved at {project_dir}.")
+            if speak: speak(msg)
+            return msg
 
     if dependencies:
         _update("installing")

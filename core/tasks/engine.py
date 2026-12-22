@@ -323,6 +323,9 @@ class TaskEngine:
         flags = self._flags[tid]
         profile = self.agents().get(task["agent"]) or agent_profiles.FALLBACK
         tools = self._tools_factory(task, profile)
+        if hasattr(tools, "note_urls"):          # addresses the user gave are fair to follow
+            tools.note_urls(task.get("task", ""))
+            tools.note_urls("\n".join(str(n) for n in task.get("notes_in") or []))
         decls = tools.declarations()
         system = self._system_prompt(task, profile, getattr(tools, "has_web", True))
         ask = self._ask
@@ -363,6 +366,8 @@ class TaskEngine:
             fresh = self.store.get(tid)
             if fresh["notes_in"]:
                 notes = list(fresh["notes_in"])
+                if hasattr(tools, "note_urls"):
+                    tools.note_urls("\n".join(str(n) for n in notes))
                 turns.append({"role": "user", "text": "[UPDATE FROM THE USER, while you work]\n"
                                                       + "\n".join(f"- {n}" for n in notes)})
                 self.store.mutate(tid, lambda x: x.update(notes_in=[]))
@@ -495,7 +500,10 @@ class TaskEngine:
             if not src.is_file() or src.stat().st_size > 50_000_000:
                 continue
             dest.mkdir(parents=True, exist_ok=True)
-            target = dest / src.name
+            target, n = dest / src.name, 1
+            while target.exists():               # two attachments, one name
+                target = dest / f"{src.stem}_{n}{src.suffix}"
+                n += 1
             shutil.copyfile(src, target)
-            names.append(f"inputs/{src.name}")
+            names.append(f"inputs/{target.name}")
         return names

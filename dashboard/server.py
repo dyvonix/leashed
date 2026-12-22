@@ -80,6 +80,21 @@ def _get_gemini_key() -> str | None:
     except Exception:
         return None
 
+def _cfg(key: str, default=None):
+    try:
+        import json as _json
+        with open(BASE_DIR / "config" / "api_keys.json", "r", encoding="utf-8") as f:
+            return _json.load(f).get(key, default)
+    except Exception:
+        return default
+
+
+def _bind_host() -> str:
+    """Loopback unless "dashboard_lan": true. Exposing a remote-control channel
+    to the whole network is a decision the user makes, not a default."""
+    return "0.0.0.0" if _cfg("dashboard_lan", False) else "127.0.0.1"
+
+
 _KEY_CHARS = [c for c in (string.ascii_uppercase + string.digits)
               if c not in ('O', 'I', 'L', '0', '1')]
 
@@ -679,6 +694,8 @@ def _read(name: str) -> str:
 # limit is that an attacker's cost grows while a person who mistypes their key
 # twice never notices it exists.
 _TOKEN_TTL_SECONDS = 12 * 3600
+_DEVICE_TTL_SECONDS = 30 * 24 * 3600   # a paired phone must re-pair after 30 days
+_TICKET_TTL_SECONDS = 30                 # one-time WebSocket tickets
 _LOGIN_MAX_TRIES   = 6
 _LOGIN_WINDOW      = 300.0      # seconds the counter looks back over
 _LOGIN_LOCKOUT     = 300.0      # seconds an address waits after using them up
@@ -724,6 +741,7 @@ class DashboardServer:
         # and `_auth` sweeps as it reads so nothing has to run a timer.
         self._tokens: dict[str, float]    = {}
         self._token_keys: dict[str, str]  = {}   # auth_token → session_key
+        self._tickets: dict[str, tuple]   = {}   # one-time ws ticket → (token, expires)
         self._aes_cache:  dict[str, bytes]= {}   # session_key → AES bytes
         self._clients: set[WebSocket]     = set()
         self._history: list[dict]         = []
@@ -782,7 +800,7 @@ class DashboardServer:
             import json as _json
             with open(BASE_DIR / "config" / "api_keys.json", "r",
                       encoding="utf-8") as f:
-                if not _json.load(f).get("dashboard_https"):
+                if not _json.load(f).get("dashboard_https", True):
                     return False
         except Exception:
             return False
@@ -865,6 +883,17 @@ class DashboardServer:
             return _valid(req.headers.get("authorization", "")
                           .removeprefix("Bearer ").strip())
 
+        def _redeem(ticket: str) -> str:
+            """One-time WebSocket ticket -> the session token it was minted for,
+            or ''. Replaces putting the long-lived token in the URL, where it
+            lands in browser history and server logs."""
+            now = time.time()
+            self._tickets = {t: v for t, v in self._tickets.items() if v[1] > now}
+            entry = self._tickets.pop((ticket or "").strip(), None)
+            if not entry:
+                return ""
+            return entry[0] if _valid(entry[0]) else ""
+
         def _who(req: Request) -> str:
             """The client address a throttle counts against."""
             return (getattr(getattr(req, "client", None), "host", "") or "unknown")
@@ -940,7 +969,7 @@ class DashboardServer:
             self._tokens[tok] = time.time()
             self._token_keys[tok] = key
             self._aes_key(key)
-            self._device_sessions[dev_tok] = {"session_key": key}
+            self._device_sessions[dev_tok] = {"session_key": key, "created": time.time()}
 
             if self._connect_callback:
                 self._connect_callback()
@@ -973,9 +1002,11 @@ class DashboardServer:
             except Exception:
                 return JSONResponse({"ok": False}, status_code=400)
             dev_tok = (body.get("device_token") or "").strip()
-            if not dev_tok or dev_tok not in self._device_sessions:
+            info = self._device_sessions.get(dev_tok) if dev_tok else None
+            if not info or time.time() - info.get("created", 0) > _DEVICE_TTL_SECONDS:
+                self._device_sessions.pop(dev_tok, None)
                 return JSONResponse({"ok": False}, status_code=401)
-            session_key = self._device_sessions[dev_tok]["session_key"]
+            session_key = info["session_key"]
             tok = secrets.token_urlsafe(32)
             self._tokens[tok] = time.time()
             self._token_keys[tok] = session_key
@@ -1012,6 +1043,37 @@ class DashboardServer:
                 self._tokens[mine] = keep
             return JSONResponse({"ok": True, "revoked": count, "sessions_ended": live})
 
+        def _dev_id(dev_tok: str) -> str:
+            return hashlib.sha256(dev_tok.encode()).hexdigest()[:10]
+
+        @app.get("/api/devices")
+        async def list_devices(req: Request):
+            if not _auth(req):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            return JSONResponse({"devices": [
+                {"id": _dev_id(t), "paired": v.get("created", 0)}
+                for t, v in self._device_sessions.items()]})
+
+        @app.post("/api/revoke-device")
+        async def revoke_device(req: Request):
+            """Revoke ONE paired device and end its live sessions."""
+            if not _auth(req):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            body = await req.json()
+            did  = str(body.get("id", ""))
+            hit  = [t for t in self._device_sessions if _dev_id(t) == did]
+            if not hit:
+                return JSONResponse({"ok": False, "error": "No such device"}, status_code=404)
+            sk   = self._device_sessions.pop(hit[0])["session_key"]
+            mine = req.headers.get("authorization", "").removeprefix("Bearer ").strip()
+            ended = 0
+            for tk, k in list(self._token_keys.items()):
+                if k == sk and tk != mine:
+                    self._tokens.pop(tk, None)
+                    self._token_keys.pop(tk, None)
+                    ended += 1
+            return JSONResponse({"ok": True, "sessions_ended": ended})
+
         @app.post("/api/command")
         async def command(req: Request):
             if not _auth(req):
@@ -1031,6 +1093,17 @@ class DashboardServer:
                     self._wake_callback()
             return JSONResponse({"ok": True})
 
+        @app.post("/api/ticket")
+        async def ticket_ep(req: Request):
+            if not _auth(req):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            if len(self._tickets) > 50:
+                return JSONResponse({"error": "Too many tickets"}, status_code=429)
+            tok = req.headers.get("authorization", "").removeprefix("Bearer ").strip()
+            ticket = secrets.token_urlsafe(24)
+            self._tickets[ticket] = (tok, time.time() + _TICKET_TTL_SECONDS)
+            return JSONResponse({"ticket": ticket})
+
         @app.post("/api/wake")
         async def wake_ep(req: Request):
             if not _auth(req):
@@ -1042,9 +1115,9 @@ class DashboardServer:
         # ── Phone mic real-time audio → Gemini Live ──────────────────────────
 
         @app.websocket("/ws/phone-audio")
-        async def phone_audio_ws(websocket: WebSocket, token: str = ""):
-            tok = token.strip()
-            if not _valid(tok):
+        async def phone_audio_ws(websocket: WebSocket, ticket: str = ""):
+            tok = _redeem(ticket)
+            if not tok:
                 await websocket.close(code=4001)
                 return
             await websocket.accept()
@@ -1144,21 +1217,21 @@ class DashboardServer:
             return JSONResponse({"files": files})
 
         @app.get("/uploads/{filename}")
-        async def download_file(filename: str, token: str = ""):
-            # Auth via query param — browser <a download> can't send custom headers
-            tok = token.strip()
-            if not _valid(tok):
+        async def download_file(filename: str, req: Request):
+            # Bearer header only (the page fetches and saves a blob); the token
+            # is never put in a URL.
+            if not _auth(req):
                 return JSONResponse({"error": "Unauthorized"}, status_code=401)
-            safe = re.sub(r'[/\\]', '', filename)
+            safe = _safe_filename(filename)
             path = self._uploads_dir / safe
             if not path.exists() or not path.is_file():
                 return JSONResponse({"error": "Not found"}, status_code=404)
             return FileResponse(str(path), filename=safe)
 
         @app.websocket("/ws")
-        async def ws_ep(websocket: WebSocket, token: str = ""):
-            tok = token.strip()
-            if not _valid(tok):
+        async def ws_ep(websocket: WebSocket, ticket: str = ""):
+            tok = _redeem(ticket)
+            if not tok:
                 await websocket.close(code=4001)
                 return
             await websocket.accept()
@@ -1217,7 +1290,7 @@ class DashboardServer:
                 f"https://{self._ip}:{SECURE_PORT}/{path}{query}",
                 status_code=307)
 
-        cfg = uvicorn.Config(bounce, host="0.0.0.0", port=PORT,
+        cfg = uvicorn.Config(bounce, host=_bind_host(), port=PORT,
                              log_level="warning")
         print(f"[Dashboard] Type by hand:  {self._ip}:{PORT}  "
               f"(sends you to the secure page)")
@@ -1232,8 +1305,9 @@ class DashboardServer:
         # Startup only CHECKS — see report_network_access for why it never
         # asks for administrator rights here. In a thread: reading the
         # firewall rules takes about a second.
-        asyncio.get_running_loop().run_in_executor(
-            None, report_network_access, PORT, SECURE_PORT)
+        if _cfg("dashboard_lan", False):
+            asyncio.get_running_loop().run_in_executor(
+                None, report_network_access, PORT, SECURE_PORT)
 
         # Only make a certificate if HTTPS was actually asked for. Generating
         # one nobody uses just leaves a private key on disk.
@@ -1241,7 +1315,7 @@ class DashboardServer:
             import json as _json
             with open(BASE_DIR / "config" / "api_keys.json", "r",
                       encoding="utf-8") as f:
-                if _json.load(f).get("dashboard_https"):
+                if _json.load(f).get("dashboard_https", True):
                     _ensure_certs()
         except Exception:
             pass
@@ -1273,7 +1347,7 @@ class DashboardServer:
                   'certificate once).')
 
         cfg = uvicorn.Config(
-            self.app, host="0.0.0.0",
+            self.app, host=_bind_host(),
             port=SECURE_PORT if use_ssl else PORT, log_level="warning",
             **({"ssl_keyfile": str(ssl_key), "ssl_certfile": str(ssl_cert)}
                if use_ssl else {}),
@@ -1295,7 +1369,7 @@ class DashboardServer:
         # being tested for, so setting it made the probe always succeed.
         _probe = _socket.socket()
         try:
-            _probe.bind(("0.0.0.0", SECURE_PORT if use_ssl else PORT))
+            _probe.bind((_bind_host(), SECURE_PORT if use_ssl else PORT))
         except OSError as exc:
             _probe.close()
             self._bind_error = (
@@ -1307,6 +1381,10 @@ class DashboardServer:
             return
         _probe.close()
 
+        if _bind_host() == "127.0.0.1":
+            print("[Dashboard] Listening on this PC only. For phone access set "
+                  '"dashboard_lan": true in config/api_keys.json (and keep '
+                  '"dashboard_https" on).')
         print(f"[Dashboard] {self.get_url()}")
         print("[Dashboard] Press 'Remote Control' in ULTRON UI to get the QR code.")
         await uvicorn.Server(cfg).serve()

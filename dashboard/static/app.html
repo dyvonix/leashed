@@ -244,20 +244,50 @@
     const wake  = document.getElementById('wake');
 
     const _wsProto = location.protocol === 'https:' ? 'wss' : 'ws';
-    const _wsUrl   = `${_wsProto}://${location.host}/ws?token=${encodeURIComponent(_authToken)}`;
-    const ws       = new WebSocket(_wsUrl);
+    // The long-lived token never goes in a URL: ask for a 30-second
+    // one-time ticket and connect with that.
+    async function _getTicket() {
+      const r = await fetch('/api/ticket', {
+        method: 'POST', headers: { Authorization: 'Bearer ' + _authToken } });
+      if (!r.ok) throw new Error('ticket ' + r.status);
+      return (await r.json()).ticket;
+    }
 
-    ws.onopen    = () => { sys('Remote session active.'); toast('Connected to ULTRON'); };
-    ws.onclose   = () => sys('Connection lost — refresh to reconnect.');
-    ws.onerror   = () => sys('Connection error.');
-    ws.onmessage = (e) => {
-      const m = JSON.parse(e.data);
-      if (m.type === 'log')           append(m.speaker, m.text);
-      if (m.type === 'status')        setStatus(m.state);
-      if (m.type === 'wake')          sys('Wake word detected — connecting…');
-      if (m.type === 'sys')           sys(m.text);
-      if (m.type === 'file_received') _onFileReceived(m);
-    };
+    // Downloads: fetch with the bearer header and save the blob.
+    document.addEventListener('click', async (ev) => {
+      const a = ev.target.closest && ev.target.closest('a[data-dl]');
+      if (!a) return;
+      ev.preventDefault();
+      const name = decodeURIComponent(a.getAttribute('data-dl'));
+      try {
+        const r = await fetch('/uploads/' + encodeURIComponent(name),
+          { headers: { Authorization: 'Bearer ' + _authToken } });
+        if (!r.ok) throw new Error(r.status);
+        const url = URL.createObjectURL(await r.blob());
+        const t = document.createElement('a');
+        t.href = url; t.download = name; document.body.appendChild(t); t.click(); t.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+      } catch (_) { toast('Download failed'); }
+    });
+
+    let ws;
+    (async () => {
+      let ticket;
+      try { ticket = await _getTicket(); }
+      catch (_) { sys('Session expired — log in again.'); return; }
+      ws = new WebSocket(`${_wsProto}://${location.host}/ws?ticket=${encodeURIComponent(ticket)}`);
+      ws.onopen    = () => { sys('Remote session active.'); toast('Connected to ULTRON'); };
+      ws.onclose   = () => sys('Connection lost — refresh to reconnect.');
+      ws.onerror   = () => sys('Connection error.');
+      ws.onmessage = (e) => {
+        const m = JSON.parse(e.data);
+        if (m.type === 'log')           append(m.speaker, m.text);
+        if (m.type === 'status')        setStatus(m.state);
+        if (m.type === 'wake')          sys('Wake word detected — connecting…');
+        if (m.type === 'sys')           sys(m.text);
+        if (m.type === 'file_received') _onFileReceived(m);
+      };
+    })();
 
     function setStatus(s) {
       if (s === 'active') {
@@ -354,12 +384,11 @@
         if (xhr.status === 200) {
           let savedName = file.name;
           try { savedName = JSON.parse(xhr.responseText).name || file.name; } catch {}
-          const dlUrl = `/uploads/${encodeURIComponent(savedName)}?token=${encodeURIComponent(_authToken)}`;
           if (bar)  { bar.style.width = '100%'; bar.style.background = 'var(--green)'; }
           if (st)   { st.textContent = '✓'; st.className = 'fc-status done'; }
           if (lbl)  lbl.textContent = 'Sent';
           if (meta) meta.insertAdjacentHTML('beforeend',
-            `<a class="fc-dl" href="${dlUrl}" download="${esc(savedName)}">⬇ Download back</a>`);
+            `<a class="fc-dl" href="#" data-dl="${encodeURIComponent(savedName)}">⬇ Download back</a>`);
           toast('File sent!');
         } else {
           let errMsg = 'Upload failed';
@@ -384,7 +413,6 @@
 
     // File received by another WebSocket client (e.g., second open tab)
     function _onFileReceived(m) {
-      const dlUrl = `/uploads/${encodeURIComponent(m.name)}?token=${encodeURIComponent(_authToken)}`;
       const card  = document.createElement('div');
       card.className = 'msg-file';
       card.innerHTML = `
@@ -393,7 +421,7 @@
           <div class="fc-lbl">Received</div>
           <div class="fc-name">${esc(m.name)}</div>
           <div class="fc-size">${_fmtSize(m.size)}</div>
-          <a class="fc-dl" href="${dlUrl}" download="${esc(m.name)}">⬇ Download</a>
+          <a class="fc-dl" href="#" data-dl="${encodeURIComponent(m.name)}">⬇ Download</a>
         </div>
         <div class="fc-status done">✓</div>
       `;
@@ -526,7 +554,7 @@
 
       const wsProto = location.protocol === 'https:' ? 'wss' : 'ws';
       const ws = new WebSocket(
-        `${wsProto}://${location.host}/ws/phone-audio?token=${encodeURIComponent(_authToken)}`
+        `${wsProto}://${location.host}/ws/phone-audio?ticket=${encodeURIComponent(await _getTicket())}`
       );
       ws.binaryType = 'arraybuffer';
 

@@ -48,3 +48,11 @@ desktop.ini
 logs/
 downloads/
 screenshots/
+
+# ── Added by the hardened fork: local state that must not be published ─────────
+config/plugin_trust.json      # which plugin files YOU approved (hashes of your plugins)
+uploads/
+workspace/
+cloud_state/
+reports/
+memory/tasks/

@@ -8,8 +8,44 @@ say in the user's language.
 """
 from __future__ import annotations
 
+import re
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
+
+# A task is handed a file by a MODEL's say-so, copied into the task's folder and
+# read by an agent that also reaches the web. Anything on the computer would be
+# one prompt injection from leaving it, so only the user's own document folders
+# qualify, and credential-looking files and folders never do.
+_TASK_INPUT_ROOTS = ("Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music")
+_SECRET_DIRS = {".ssh", ".aws", ".gnupg", ".azure", ".kube", ".git", "appdata", "config",
+                "memory", "node_modules", "cookies"}
+_SECRET_NAME = re.compile(
+    r"(^\.env|api[_-]?keys?|credential|secret|token|passw|id_rsa|id_ed25519|\.pem$|\.key$|"
+    r"\.pfx$|\.p12$|\.ppk$|\.kdbx$|cookies|login data|wallet|seed ?phrase)", re.I)
+
+
+def _task_input(raw: str):
+    """(path, "") if a task may be given this file, else (None, why)."""
+    try:
+        path = Path(str(raw)).expanduser().resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None, "that is not a usable file path"
+    if not path.is_file():
+        return None, "no such file"
+    home = Path.home().resolve()
+    app = Path(__file__).resolve().parent.parent
+    roots = [home / n for n in _TASK_INPUT_ROOTS] + [app / "uploads"]
+    for root in roots:
+        try:
+            rel = path.relative_to(root.resolve())
+        except ValueError:
+            continue
+        if any(part.lower() in _SECRET_DIRS for part in rel.parts[:-1]) or _SECRET_NAME.search(path.name):
+            return None, "that looks like a credential or settings file, so tasks cannot be given it"
+        return path, ""
+    return None, ("tasks can only be given files from Desktop, Documents, Downloads, Pictures, "
+                  "Videos or Music — ask the user to move the file there")
 
 
 def _when(at: str) -> float:
@@ -58,7 +94,12 @@ def background_tasks(parameters: dict, player=None) -> str:
                 not_before = _when(a["at"])
             except ValueError as e:
                 return outcome.failed("background_tasks", str(e))
-        files = [a["file_path"]] if a.get("file_path") else None
+        files = None
+        if a.get("file_path"):
+            allowed, why = _task_input(a["file_path"])
+            if allowed is None:
+                return outcome.failed("background_tasks", why)
+            files = [str(allowed)]
         try:
             t = eng.start(task, agent=a.get("agent") or "general", minutes=a.get("minutes"),
                           deliver=a.get("deliver") or "voice", not_before=not_before, files=files)

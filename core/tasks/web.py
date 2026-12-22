@@ -28,6 +28,8 @@ import ipaddress
 import re
 import socket
 import tempfile
+import threading
+import time
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
@@ -37,6 +39,11 @@ _MAX_BYTES = 6_000_000          # a page larger than this is not an article
 _MAX_PDF_BYTES = 20_000_000
 _MAX_REDIRECTS = 4
 _TIMEOUT = 20
+_TOTAL_SECONDS = 45             # per page, redirects and download together
+_MAX_LINKS = 1000
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+_tls = threading.local()        # is the connect guard active on this thread?
+_guard_state = None             # None = not tried, True = installed, False = unavailable
 _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
@@ -47,6 +54,73 @@ class Refused(ValueError):
 
 class FetchError(RuntimeError):
     """The address was allowed, but nothing readable came back."""
+
+
+def _blocked_ip(ip) -> bool:
+    """True for anything that is not an ordinary public address.
+
+    `not is_global` rather than a list of private ranges: the list missed
+    100.64.0.0/10 (carrier-grade NAT, and where Tailscale lives). An IPv6
+    address that wraps an IPv4 one (::ffff:a.b.c.d, 6to4, Teredo, NAT64) is
+    judged by the address inside it."""
+    if isinstance(ip, str):
+        ip = ipaddress.ip_address(ip.split("%")[0])
+    if ip.version == 6:
+        inner = [ip.ipv4_mapped, ip.sixtofour]
+        if ip.teredo:
+            inner.append(ip.teredo[1])
+        if ip in _NAT64:
+            inner.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+        if any(i is not None and _blocked_ip(i) for i in inner):
+            return True
+    return (not ip.is_global) or ip.is_multicast
+
+
+def _install_guard() -> bool:
+    """Make the CONNECT itself refuse non-public addresses.
+
+    check_url resolves a name and requests resolves it again a moment later; a
+    hostname that answers "public" the first time and "127.0.0.1" the second
+    (DNS rebinding) would slip between the two. Here the address that was
+    checked is the address that is connected to, and the hostname is still
+    used for TLS, so certificates keep verifying. Active only on threads that
+    set _tls.on (fetch_document), and skipped when a proxy is configured —
+    then the connection goes to the proxy, which is the proxy's job to police."""
+    global _guard_state
+    if _guard_state is not None:
+        return _guard_state
+    try:
+        import requests
+        from urllib3.util import connection as _conn
+
+        if requests.utils.getproxies():
+            _guard_state = False
+            return False
+        original = _conn.create_connection
+
+        def guarded(address, *args, **kwargs):
+            if not getattr(_tls, "on", False):
+                return original(address, *args, **kwargs)
+            host, port = address
+            infos = socket.getaddrinfo(str(host).strip("[]"), port, 0, socket.SOCK_STREAM)
+            ips = list(dict.fromkeys(info[4][0] for info in infos))
+            for ip in ips:
+                if _blocked_ip(ip):
+                    raise Refused(f"'{host}' points at a local or private network address")
+            last = None
+            for ip in ips:
+                try:
+                    return original((ip, port), *args, **kwargs)
+                except OSError as e:
+                    last = e
+            raise last or OSError(f"could not connect to {host}")
+
+        _conn.create_connection = guarded
+        _guard_state = True
+    except Exception as e:          # no requests/urllib3 here: fall back to check_url alone
+        print(f"[Tasks] connect guard unavailable ({type(e).__name__}); address check only")
+        _guard_state = False
+    return _guard_state
 
 
 def check_url(url: str) -> str:
@@ -63,17 +137,25 @@ def check_url(url: str) -> str:
     except socket.gaierror:
         raise Refused(f"'{host}' does not resolve") from None
     for info in infos:
-        ip = ipaddress.ip_address(info[4][0].split("%")[0])
-        if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
-                or ip.is_multicast or ip.is_unspecified):
+        if _blocked_ip(info[4][0]):
             raise Refused(f"'{host}' points at a local or private network address")
     return url
 
 
-def _text_from_html(raw: bytes, encoding: str | None) -> tuple[str, str]:
+def _text_from_html(raw: bytes, encoding: str | None, base: str = "") -> tuple[str, str, list]:
     from bs4 import BeautifulSoup
 
     soup = BeautifulSoup(raw, "html.parser", from_encoding=encoding)
+    # Every address the page itself offers. The research tools may only follow
+    # an address that came from somewhere (see core/tasks/tools.py), so what a
+    # page links to has to be recorded before the menus are stripped out.
+    links = []
+    for a in soup.find_all("a", href=True):
+        href = urljoin(base, str(a["href"]).strip())
+        if href.lower().startswith(("http://", "https://")):
+            links.append(href)
+        if len(links) >= _MAX_LINKS:
+            break
     title = (soup.title.get_text(" ", strip=True) if soup.title else "")[:300]
     for tag in soup(["script", "style", "noscript", "svg", "nav", "footer", "header",
                      "aside", "form", "iframe", "button"]):
@@ -94,7 +176,7 @@ def _text_from_html(raw: bytes, encoding: str | None) -> tuple[str, str]:
     if len(body) < 200:                     # pages that are not built from <p>
         body = root.get_text("\n", strip=True)
     body = re.sub(r"\n{3,}", "\n\n", body)
-    return title, body
+    return title, body, links
 
 
 def _text_from_pdf(data: bytes) -> str:
@@ -122,8 +204,12 @@ def fetch_document(url: str) -> dict:
 
     current = check_url(url)
     resp = None
+    deadline = time.monotonic() + _TOTAL_SECONDS
+    _tls.on = _install_guard()
     try:
         for _ in range(_MAX_REDIRECTS + 1):
+            if time.monotonic() > deadline:
+                raise FetchError("the site took too long")
             resp = requests.get(current, headers={"User-Agent": _UA, "Accept-Language": "*"},
                                 timeout=_TIMEOUT, allow_redirects=False, stream=True)
             if resp.is_redirect or resp.status_code in (301, 302, 303, 307, 308):
@@ -137,9 +223,14 @@ def fetch_document(url: str) -> dict:
         else:
             raise FetchError("too many redirects")
     except (Refused, FetchError):
+        _tls.on = False
         raise
     except Exception as e:
+        _tls.on = False
+        if isinstance(e.__cause__, Refused) or isinstance(getattr(e, "args", [None])[0], Refused):
+            raise FetchError("that address points at a local or private network") from None
         raise FetchError(f"could not load the page ({type(e).__name__})") from None
+    _tls.on = False             # connecting is over; reading uses the open socket
 
     if resp.status_code >= 400:
         resp.close()
@@ -150,21 +241,27 @@ def fetch_document(url: str) -> dict:
     chunks, size = [], 0
     try:
         for chunk in resp.iter_content(65536):
+            if time.monotonic() > deadline:
+                raise FetchError("the download took too long")
             size += len(chunk)
             if size > limit:
                 break
             chunks.append(chunk)
+    except FetchError:
+        raise
     except Exception as e:
         raise FetchError(f"the download broke off ({type(e).__name__})") from None
     finally:
         resp.close()
+        _tls.on = False
     data = b"".join(chunks)
 
+    links: list = []
     try:
         if "pdf" in ctype or data[:5] == b"%PDF-":
             title, body = "", _text_from_pdf(data)
         elif "html" in ctype or b"<html" in data[:2000].lower():
-            title, body = _text_from_html(data, resp.encoding)
+            title, body, links = _text_from_html(data, resp.encoding, current)
         elif ctype.startswith("text/") or "json" in ctype or "xml" in ctype:
             title, body = "", data.decode(resp.encoding or "utf-8", errors="replace")
         else:
@@ -177,7 +274,7 @@ def fetch_document(url: str) -> dict:
     body = body.strip()
     if not body:
         raise FetchError("the page has no readable text (it may need a browser)")
-    return {"url": current, "title": title, "text": body}
+    return {"url": current, "title": title, "text": body, "links": links}
 
 
 def format_page(doc: dict, max_chars: int = 15_000) -> str:

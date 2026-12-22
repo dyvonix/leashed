@@ -8,8 +8,12 @@ toggling a plugin does not require restarting the app or re-importing anything.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import importlib.util
 import inspect
+import json
+import os
 import re
 import sys
 import traceback
@@ -285,6 +289,72 @@ def _load_error(path: Path, plugins_dir: Path, exc: Exception) -> str:
     return f"Failed to load: {exc}"
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+#  TRUST: a plugin is code, so it runs only if you have approved THAT code
+# ─────────────────────────────────────────────────────────────────────────────
+# Importing a plugin executes it, in this process, with this user's rights, at
+# every start-up — before anything asks whether it is enabled. Plugins are
+# shared one file at a time, so "a .py appeared in plugins/" must not be enough.
+#
+#   * A plugin loads only if config/plugin_trust.json lists its file with the
+#     SHA-256 of what is on disk now. Unlisted or changed -> not imported.
+#   * The digest also covers plugins/__init__.py and every _helper.py, because
+#     a plugin imports them and they run too. Change a helper and every plugin
+#     must be re-approved.
+#   * The bytes that were hashed are the bytes that run (no second read, no
+#     stale .pyc for the plugin file itself).
+#   * A plugin switched off is not imported at all.
+#
+# Approve after READING the file:   python -m core.plugin_loader trust NAME.py
+#   list / untrust are there too.   Limit: this stops a dropped or tampered file,
+#   not someone who can already edit config/ — that person owns the app anyway.
+
+def _trust_path(plugins_dir: Path) -> Path:
+    return plugins_dir.parent / "config" / "plugin_trust.json"
+
+
+def _load_trust(plugins_dir: Path) -> dict:
+    try:
+        doc = json.loads(_trust_path(plugins_dir).read_text(encoding="utf-8"))
+        listed = doc.get("plugins") if isinstance(doc, dict) else None
+        if isinstance(listed, dict):
+            return {str(k): str(v).strip().lower() for k, v in listed.items()}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _save_trust(plugins_dir: Path, listed: dict) -> None:
+    path = _trust_path(plugins_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"version": 1, "plugins": dict(sorted(listed.items()))},
+                              indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _bundle_digest(path: Path, source: bytes, plugins_dir: Path) -> str:
+    """SHA-256 over the plugin's bytes plus __init__.py and every _helper.py
+    beside it. Line endings are normalised so a CRLF checkout matches."""
+    parts = {path.name: source}
+    for extra in plugins_dir.glob("_*.py"):          # includes __init__.py
+        parts[extra.name] = extra.read_bytes()
+    h = hashlib.sha256()
+    for name in sorted(parts):
+        data = parts[name].replace(b"\r\n", b"\n")
+        h.update(name.encode("utf-8") + b"\0" + str(len(data)).encode() + b"\0" + data)
+    return h.hexdigest()
+
+
+def _trust_status(path: Path, source: bytes, plugins_dir: Path, trust: dict) -> tuple:
+    """("trusted" | "modified" | "untrusted", digest)."""
+    digest = _bundle_digest(path, source, plugins_dir)
+    want = trust.get(path.name)
+    if want is None:
+        return "untrusted", digest
+    return ("trusted" if hmac.compare_digest(want, digest) else "modified"), digest
+
+
 def discover_plugins(plugins_dir: Path, core_tool_names: set[str],
                       logger: Callable[[str], None] = print,
                       notify: Callable[[str], None] | None = None) -> PluginRegistry:
@@ -299,19 +369,50 @@ def discover_plugins(plugins_dir: Path, core_tool_names: set[str],
     valid: dict[str, PluginRecord] = {}
     all_records: list[PluginRecord] = []
 
+    trust = _load_trust(plugins_dir)
     files = sorted(plugins_dir.glob("*.py"), key=lambda p: p.name)  # deterministic order
     for path in files:
         if path.name.startswith("_"):
             continue
+        # A switched-off plugin is not imported: importing is what runs it.
+        if get_plugin_enabled(path.stem) is False:
+            rec = PluginRecord(name=path.stem, file=path.name,
+                               error="Disabled — not loaded. Enable it and restart to use it.")
+            all_records.append(rec)
+            logger(f"Plugin skipped: {path.name} — disabled, not imported.")
+            continue
+
+        try:
+            source = path.read_bytes()
+            status, digest = _trust_status(path, source, plugins_dir, trust)
+        except OSError as e:
+            status, digest, source = "unreadable", "", b""
+            logger(f"Plugin unreadable: {path.name} — {e}")
+        if status != "trusted":
+            why = {"untrusted": "not approved yet",
+                   "modified": "changed since it was approved",
+                   "unreadable": "could not be read"}[status]
+            rec = PluginRecord(
+                name=path.stem, file=path.name,
+                error=(f"Not loaded — {why}. Read the file, then approve it with:  "
+                       f"python -m core.plugin_loader trust {path.name}   "
+                       f"(sha256 {digest[:12]}…)"))
+            all_records.append(rec)
+            logger(f"Plugin rejected: {path.name} — {rec.error}")
+            continue
+
         try:
             module_name = f"plugins.{path.stem}"
             spec = importlib.util.spec_from_file_location(module_name, path)
             if spec is None or spec.loader is None:
                 raise ImportError("could not build import spec")
+            # Run exactly the bytes that were hashed, not whatever is on disk
+            # (or cached as .pyc) a moment later.
+            code = compile(source, str(path), "exec", dont_inherit=True)
             module = importlib.util.module_from_spec(spec)
             sys.modules[module_name] = module
             try:
-                spec.loader.exec_module(module)
+                exec(code, module.__dict__)
             except Exception:
                 sys.modules.pop(module_name, None)
                 raise
@@ -350,3 +451,64 @@ def discover_plugins(plugins_dir: Path, core_tool_names: set[str],
     if rejected:
         notify(f"{rejected} plugin(s) could not be loaded — see the console.")
     return registry
+
+
+# ── approve / inspect plugins:  python -m core.plugin_loader ... ──────────────
+def _cli(argv: list) -> int:
+    import argparse
+
+    ap = argparse.ArgumentParser(prog="python -m core.plugin_loader",
+                                 description="Approve plugins before they are allowed to run.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list", help="show every plugin file and whether it is approved")
+    t = sub.add_parser("trust", help="approve the plugin file(s) as they are NOW")
+    t.add_argument("files", nargs="*", help="file names in plugins/, e.g. cloud_agent.py")
+    t.add_argument("--all", action="store_true", help="every plugin file present")
+    t.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    u = sub.add_parser("untrust", help="withdraw approval")
+    u.add_argument("files", nargs="+")
+    args = ap.parse_args(argv)
+
+    plugins_dir = Path(__file__).resolve().parent.parent / "plugins"
+    trust = _load_trust(plugins_dir)
+    present = {p.name: p for p in sorted(plugins_dir.glob("*.py")) if not p.name.startswith("_")}
+
+    if args.cmd == "list":
+        for name, p in present.items():
+            status, digest = _trust_status(p, p.read_bytes(), plugins_dir, trust)
+            print(f"{status:10} {name}  {digest[:12]}")
+        for name in sorted(set(trust) - set(present)):
+            print(f"{'missing':10} {name}  (approved, file not present)")
+        return 0
+
+    if args.cmd == "untrust":
+        for name in args.files:
+            print(("withdrawn: " if trust.pop(name, None) else "not listed: ") + name)
+        _save_trust(plugins_dir, trust)
+        return 0
+
+    names = list(present) if args.all else args.files
+    if not names:
+        print("Name the file(s) to approve, or use --all.")
+        return 2
+    for name in names:
+        p = present.get(name)
+        if p is None:
+            print(f"No such plugin file: {name}")
+            return 2
+        source = p.read_bytes()
+        _, digest = _trust_status(p, source, plugins_dir, trust)
+        print(f"{name}: {len(source):,} bytes, sha256 {digest}")
+        if not args.yes and input("  Have you read it and want it to run? [y/N] ").strip().lower() != "y":
+            print("  skipped")
+            continue
+        trust[name] = digest
+        print("  approved")
+    _save_trust(plugins_dir, trust)
+    return 0
+
+
+if __name__ == "__main__":
+    if str(Path(__file__).resolve().parent.parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    raise SystemExit(_cli(sys.argv[1:]))

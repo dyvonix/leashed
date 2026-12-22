@@ -1,3 +1,8 @@
+> # Leashed
+> *The voice-first AI desktop assistant that stays on its leash.*
+>
+> **Leashed** is a hardened fork of ULTRON by FatihMakes (CC BY-NC 4.0, non-commercial). It adds security fixes to the dashboard, project builder, cloud server, plugin loader and background tasks. See [NOTICE.md](NOTICE.md) for attribution and [HARDENING.md](HARDENING.md) for what changed, how to install, and its limits.
+
 # ⚡ ULTRON — Advanced Personal AI & Autonomous Intelligence System
 
 ### Beyond Voice Assistants. Beyond Automation. A New Level of Human–Computer Interaction.
