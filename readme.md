@@ -3,6 +3,32 @@
 >
 > **Leashed** is a hardened fork of ULTRON by FatihMakes (CC BY-NC 4.0, non-commercial). It adds security fixes to the dashboard, project builder, cloud server, plugin loader and background tasks. See [NOTICE.md](NOTICE.md) for attribution and [HARDENING.md](HARDENING.md) for what changed, how to install, and its limits.
 
+<p align="center">
+  <img src="public/assets/ultron/ultron_cinematic.png" alt="Leashed / ULTRON head" width="260">
+</p>
+
+## Preview
+
+> These are the HUD design renders that ship with the project (`public/assets/ultron/`), not live screenshots. Real screenshots from this fork are welcome: open a PR adding them under `docs/screenshots/`.
+
+| Listening | Speaking |
+|---|---|
+| <img src="public/assets/ultron/Design_1.png" alt="HUD while listening" width="320"> | <img src="public/assets/ultron/Design_2.png" alt="HUD while speaking" width="320"> |
+
+## Quick start
+
+```powershell
+git clone https://github.com/dyvonix/leashed.git
+cd leashed
+python setup.py
+python main.py
+```
+
+- Python 3.11-3.13. Add your own Gemini API key in the app's settings; never commit `config/api_keys.json` with a key in it.
+- Phone dashboard is off the network by default. To use it on your LAN set `"dashboard_lan": true`.
+- Plugins stay unloaded until you approve them: `python -m core.plugin_loader list`, then `trust NAME.py`.
+- Lightly tested and not a full audit: run it in a VM or a separate user account first. Details in [HARDENING.md](HARDENING.md).
+
 # ⚡ ULTRON — Advanced Personal AI & Autonomous Intelligence System
 
 ### Beyond Voice Assistants. Beyond Automation. A New Level of Human–Computer Interaction.
