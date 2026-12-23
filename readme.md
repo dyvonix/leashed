@@ -19,6 +19,14 @@ Captured from the real window (`python main.py`, Windows, first run, no API key 
 |---|---|
 | <img src="docs/screenshots/hud-speaking.png" alt="HUD while speaking" width="360"> | <img src="docs/screenshots/first-run-setup.png" alt="First-run setup dialog" width="360"> |
 
+### A conversation
+
+<p align="center">
+  <img src="docs/screenshots/hud-conversation.png" alt="Leashed HUD showing a sample conversation and a drafted reply" width="720">
+</p>
+
+**Sample, not a recording.** The window is the real HUD, but the four log lines and the drafted reminder were typed in to show the layout (the model needs your own Gemini key to answer). A screenshot of a genuine session is welcome as a PR.
+
 ### Phone dashboard
 
 <p align="center">
@@ -27,7 +35,7 @@ Captured from the real window (`python main.py`, Windows, first run, no API key 
 
 The phone dashboard after pairing (local test run, loopback only, which is the default). It still carries the upstream "JARVIS" wordmark.
 
-The original design renders are in `public/assets/ultron/`. A screenshot of a conversation in progress is welcome as a PR under `docs/screenshots/`.
+The original design renders are in `public/assets/ultron/`. Screenshots from real sessions are welcome as a PR under `docs/screenshots/`.
 
 ## Quick start
 
