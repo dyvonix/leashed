@@ -7,13 +7,19 @@
   <img src="public/assets/ultron/ultron_cinematic.png" alt="Leashed / ULTRON head" width="260">
 </p>
 
-## Preview
+## Screenshots
 
-> These are the HUD design renders that ship with the project (`public/assets/ultron/`), not live screenshots. Real screenshots from this fork are welcome: open a PR adding them under `docs/screenshots/`.
+Captured from the real window (`python main.py`, Windows, first run, no API key set).
 
-| Listening | Speaking |
+<p align="center">
+  <img src="docs/screenshots/hud-listening.png" alt="Leashed HUD, listening" width="720">
+</p>
+
+| Speaking | First-run setup |
 |---|---|
-| <img src="public/assets/ultron/Design_1.png" alt="HUD while listening" width="320"> | <img src="public/assets/ultron/Design_2.png" alt="HUD while speaking" width="320"> |
+| <img src="docs/screenshots/hud-speaking.png" alt="HUD while speaking" width="360"> | <img src="docs/screenshots/first-run-setup.png" alt="First-run setup dialog" width="360"> |
+
+The original design renders are in `public/assets/ultron/`. Screenshots of the phone dashboard and a conversation in progress are welcome as a PR under `docs/screenshots/`.
 
 ## Quick start
 

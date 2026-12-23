@@ -56,3 +56,6 @@ workspace/
 cloud_state/
 reports/
 memory/tasks/
+
+# Leashed: keep the readme screenshots
+!docs/screenshots/
